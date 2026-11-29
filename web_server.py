@@ -180,28 +180,44 @@ class WardrobeWebHandler(BaseHTTPRequestHandler):
 
     server_version = "WardrobeWeb/0.1"
 
-    def _cors_headers(self):
+    def _cors_headers(self, extra_vary=()):
         origin = self.headers.get("Origin", "")
         allowed = _allowed_origin()
+        vary_values = list(extra_vary)
         if allowed and origin == allowed:
             self.send_header("Access-Control-Allow-Origin", allowed)
-            self.send_header("Vary", "Origin")
+            vary_values.append("Origin")
             self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
             self.send_header("Access-Control-Allow-Methods", "GET, PUT, POST, DELETE, OPTIONS")
             self.send_header("Access-Control-Max-Age", "600")
+        if vary_values:
+            # Один Vary із переліком полів, без перезапису Origin.
+            unique_values = list(dict.fromkeys(vary_values))
+            self.send_header("Vary", ", ".join(unique_values))
 
-    def _send_bytes(self, status, body, content_type="application/json; charset=utf-8"):
+    def _send_bytes(
+        self, status, body, content_type="application/json; charset=utf-8",
+        cache_control="no-store", extra_vary=(),
+    ):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self._cors_headers()
+        self.send_header("Cache-Control", cache_control)
+        self._cors_headers(extra_vary=extra_vary)
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
 
     def _send_json(self, status, payload):
         self._send_bytes(status, _json_bytes(payload))
+
+    def _send_photo_bytes(self, body, content_type):
+        # Лише авторизовані фото кешуються приватно у браузері; API JSON лишається no-store.
+        self._send_bytes(
+            200, body, content_type,
+            cache_control="private, max-age=3600",
+            extra_vary=("Authorization",),
+        )
 
     def _get_authenticated_user(self):
         authorization = self.headers.get("Authorization", "")
@@ -667,7 +683,7 @@ class WardrobeWebHandler(BaseHTTPRequestHandler):
             cached_photo = _wardrobe_photo_cache_get(user_id, item_id, file_id)
             if cached_photo is not None:
                 cached_bytes, cached_type = cached_photo
-                self._send_bytes(200, cached_bytes, cached_type)
+                self._send_photo_bytes(cached_bytes, cached_type)
                 return
 
             api_response = requests.get(
@@ -761,7 +777,7 @@ class WardrobeWebHandler(BaseHTTPRequestHandler):
             _wardrobe_photo_cache_set(
                 user_id, item_id, file_id, photo_bytes, detected_type
             )
-            self._send_bytes(200, photo_bytes, detected_type)
+            self._send_photo_bytes(photo_bytes, detected_type)
         except requests.RequestException:
             LOG.exception("Помилка отримання фото з Telegram")
             self._send_json(502, {"error": "photo_service_error"})
