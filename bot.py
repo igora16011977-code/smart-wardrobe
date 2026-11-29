@@ -2,6 +2,7 @@ import asyncio
 import logging
 import threading
 import os
+import time
 from io import BytesIO
 from http.server import ThreadingHTTPServer
 
@@ -122,12 +123,27 @@ async def process_event_and_get_outfit(message: types.Message, state: FSMContext
     await state.finish()
     await message.answer("🔮 *Зазирну в прогноз погоди та перегляну твою шафу. Зараз підберу для тебе образ...* ✨", reply_markup=main_keyboard, parse_mode="Markdown")
     
+    total_started = time.perf_counter()
     user_id = message.from_user.id
+
+    stage_started = time.perf_counter()
     user_city = await asyncio.to_thread(database.get_user_city, user_id)
-    
-    weather_data = await asyncio.to_thread(weather.get_weather, user_city)
-    raw_items = await asyncio.to_thread(database.get_user_wardrobe, user_id, "все")
-    
+    logging.info(
+        "Підбір образу: отримання міста — %.2f с",
+        time.perf_counter() - stage_started,
+    )
+
+    # Погода та гардероб незалежні після отримання міста — завантажуємо паралельно.
+    stage_started = time.perf_counter()
+    weather_data, raw_items = await asyncio.gather(
+        asyncio.to_thread(weather.get_weather, user_city),
+        asyncio.to_thread(database.get_user_wardrobe, user_id, "все"),
+    )
+    logging.info(
+        "Підбір образу: погода й гардероб (паралельно) — %.2f с",
+        time.perf_counter() - stage_started,
+    )
+
     if not raw_items:
         await message.answer(
             f"📍 **Погода в {user_city}:** {weather_data.get('temp', 12)}°C, {weather_data.get('description', 'без опадів')}.\n\n"
@@ -136,8 +152,17 @@ async def process_event_and_get_outfit(message: types.Message, state: FSMContext
         )
         return
 
+    stage_started = time.perf_counter()
     full_recommendation = await asyncio.to_thread(
         ai_stylist.generate_outfit_recommendation, weather_data, raw_items, event
+    )
+    logging.info(
+        "Підбір образу: генерація рекомендації Gemini — %.2f с",
+        time.perf_counter() - stage_started,
+    )
+    logging.info(
+        "Підбір образу: загальний час до готової рекомендації — %.2f с",
+        time.perf_counter() - total_started,
     )
     await message.answer(f"🌷 **Твій образ на сьогодні · {user_city}**\n\n{full_recommendation}", parse_mode="Markdown")
 
