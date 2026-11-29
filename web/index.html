@@ -105,6 +105,31 @@
     const refreshButton = document.getElementById("refreshAll");
     const backdrop = document.getElementById("modalBackdrop"), modalContent = document.getElementById("modalContent"), modalHeading = document.getElementById("modalHeading");
     let currentCategory = "все", itemsCache = [], photoObjectUrls = new Map(), activeItem = null;
+    let photoObserver = null;
+    if ("IntersectionObserver" in window) {
+      photoObserver = new IntersectionObserver(entries => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          const card = entry.target;
+          photoObserver.unobserve(card);
+          if (!card.isConnected || !grid.contains(card)) continue;
+          const item = itemsCache.find(x => String(x.id) === card.dataset.itemId);
+          const img = card.querySelector(".photo");
+          const placeholder = card.querySelector(".photo-placeholder");
+          if (!item || !img || !placeholder) continue;
+          loadPhoto(item).then(url => {
+            if (!card.isConnected || !grid.contains(card)) return;
+            img.onload = () => { placeholder.style.display = "none"; img.style.display = "block"; };
+            img.onerror = () => { img.style.display = "none"; placeholder.style.display = "grid"; };
+            img.src = url;
+          }).catch(() => {
+            if (!card.isConnected || !grid.contains(card)) return;
+            placeholder.textContent = "Фото недоступне";
+            placeholder.style.fontSize = "12px";
+          });
+        }
+      }, { root: null, rootMargin: "350px 0px", threshold: 0.01 });
+    }
     if (tg) { tg.ready(); tg.expand(); try { tg.setHeaderColor("#f2ebe4"); tg.setBackgroundColor("#f2ebe4"); } catch (_) {} }
 
     function authHeaders(json=false) { const h = {"Authorization": `tma ${tg?.initData || ""}`}; if(json) h["Content-Type"]="application/json"; return h; }
@@ -124,13 +149,21 @@
       img.onerror=()=>{img.style.display="none";placeholder.style.display="grid";};
       img.src=url;
     }
-    async function renderItems(items){revokeImages();grid.replaceChildren();countBox.textContent=pluralItems(items.length);
+    async function renderItems(items){grid.replaceChildren();countBox.textContent=pluralItems(items.length);
       if(!items.length){const empty=document.createElement("div");empty.className="empty";empty.innerHTML='<div class="empty-icon">🧺</div><h2>Тут поки порожньо</h2><p>У цій категорії ще немає речей. Додай фото через Telegram-бота — і вони з’являться тут.</p>';grid.appendChild(empty);return;}
       for(const item of items){const card=document.createElement("article");card.className="item";card.dataset.itemId=String(item.id);card.tabIndex=0;card.setAttribute("role","button");card.setAttribute("aria-label",`Відкрити ${item.title||item.description||"річ"}`);
         const wrap=document.createElement("div");wrap.className="photo-wrap";const placeholder=safeText("div","photo-placeholder","👕");const img=document.createElement("img");img.className="photo";img.alt=item.title||item.description||"Річ із гардероба";img.style.display="none";wrap.append(placeholder,img);
         const info=document.createElement("div");info.className="item-info";info.append(safeText("p","category",categoryLabel(item.category)),safeText("p","description",item.title||item.description||"Без назви"));card.append(wrap,info);
         const open=()=>openDetails(item);card.addEventListener("click",open);card.addEventListener("keydown",e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();open();}});grid.appendChild(card);
-        loadPhoto(item).then(url=>{img.onload=()=>{placeholder.style.display="none";img.style.display="block";};img.src=url;}).catch(()=>{placeholder.textContent="Фото недоступне";placeholder.style.fontSize="12px";});
+        if (photoObjectUrls.has(item.id)) {
+          const cachedUrl = photoObjectUrls.get(item.id);
+          img.onload = () => { placeholder.style.display = "none"; img.style.display = "block"; };
+          img.src = cachedUrl;
+        } else if (photoObserver) {
+          photoObserver.observe(card);
+        } else {
+          loadPhoto(item).then(url=>{if(!card.isConnected)return;img.onload=()=>{placeholder.style.display="none";img.style.display="block";};img.src=url;}).catch(()=>{if(!card.isConnected)return;placeholder.textContent="Фото недоступне";placeholder.style.fontSize="12px";});
+        }
       }
     }
     const generateOutfitsButton = document.getElementById("generateOutfits");
@@ -231,6 +264,9 @@
         const r=await fetch(`${API_BASE}/api/wardrobe/refresh`,{method:"POST",headers:authHeaders()});
         let data={};try{data=await r.json();}catch(_){}
         if(!r.ok)throw new Error(data.message||"Не вдалося оновити гардероб.");
+        // Після повного оновлення гардероба скидаємо кеш фото,
+        // щоб не показувати застарілі зображення.
+        revokeImages();
         await loadWardrobe();
         if(data.partial_failure){
           showStatus("Не всі речі вдалося оновити. Перевір з’єднання та спробуй ще раз.",true);
