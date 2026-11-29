@@ -13,12 +13,14 @@ HTTP-сервера bot.py, а не запускати другий сервер
 """
 
 import hashlib
+from collections import OrderedDict
 from io import BytesIO
 import hmac
 import json
 import logging
 import os
 import time
+from threading import Lock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qsl, urlparse
 
@@ -38,6 +40,63 @@ DEFAULT_PORT = 8765
 MAX_INIT_DATA_AGE = 24 * 60 * 60  # 24 години
 OUTFIT_CUTOUT_CACHE = {}
 OUTFIT_CUTOUT_CACHE_LIMIT = 160
+
+# Кеш оригінальних фото гардероба: обмеження за кількістю, обсягом і часом.
+WARDROBE_PHOTO_CACHE = OrderedDict()
+WARDROBE_PHOTO_CACHE_LOCK = Lock()
+WARDROBE_PHOTO_CACHE_MAX_ENTRIES = 256
+WARDROBE_PHOTO_CACHE_MAX_BYTES = 64 * 1024 * 1024
+WARDROBE_PHOTO_CACHE_TTL = 6 * 60 * 60
+WARDROBE_PHOTO_CACHE_BYTES = 0
+
+
+def _wardrobe_photo_cache_get(user_id, item_id, file_id):
+    """Повертає кешоване фото лише для пари користувач/річ/Telegram file_id."""
+    key = (int(user_id), int(item_id), str(file_id))
+    now = time.time()
+    with WARDROBE_PHOTO_CACHE_LOCK:
+        entry = WARDROBE_PHOTO_CACHE.get(key)
+        if entry is None:
+            return None
+        created_at, photo_bytes, content_type = entry
+        if now - created_at > WARDROBE_PHOTO_CACHE_TTL:
+            WARDROBE_PHOTO_CACHE.pop(key, None)
+            global WARDROBE_PHOTO_CACHE_BYTES
+            WARDROBE_PHOTO_CACHE_BYTES -= len(photo_bytes)
+            return None
+        WARDROBE_PHOTO_CACHE.move_to_end(key)
+        return photo_bytes, content_type
+
+
+def _wardrobe_photo_cache_set(user_id, item_id, file_id, photo_bytes, content_type):
+    """Додає фото до кешу; надто великі файли не кешуються."""
+    global WARDROBE_PHOTO_CACHE_BYTES
+    if len(photo_bytes) > WARDROBE_PHOTO_CACHE_MAX_BYTES:
+        return
+    key = (int(user_id), int(item_id), str(file_id))
+    with WARDROBE_PHOTO_CACHE_LOCK:
+        previous = WARDROBE_PHOTO_CACHE.pop(key, None)
+        if previous:
+            WARDROBE_PHOTO_CACHE_BYTES -= len(previous[1])
+        WARDROBE_PHOTO_CACHE[key] = (time.time(), photo_bytes, content_type)
+        WARDROBE_PHOTO_CACHE_BYTES += len(photo_bytes)
+        while (
+            len(WARDROBE_PHOTO_CACHE) > WARDROBE_PHOTO_CACHE_MAX_ENTRIES
+            or WARDROBE_PHOTO_CACHE_BYTES > WARDROBE_PHOTO_CACHE_MAX_BYTES
+        ):
+            _, removed = WARDROBE_PHOTO_CACHE.popitem(last=False)
+            WARDROBE_PHOTO_CACHE_BYTES -= len(removed[1])
+
+
+def _wardrobe_photo_cache_invalidate(user_id, item_id):
+    """Видаляє всі кешовані версії фото конкретної речі користувача."""
+    global WARDROBE_PHOTO_CACHE_BYTES
+    user_id, item_id = int(user_id), int(item_id)
+    with WARDROBE_PHOTO_CACHE_LOCK:
+        for key in list(WARDROBE_PHOTO_CACHE):
+            if key[0] == user_id and key[1] == item_id:
+                removed = WARDROBE_PHOTO_CACHE.pop(key)
+                WARDROBE_PHOTO_CACHE_BYTES -= len(removed[1])
 
 
 def _json_bytes(payload):
@@ -573,6 +632,7 @@ class WardrobeWebHandler(BaseHTTPRequestHandler):
             if not deleted:
                 self._send_json(404, {"error": "item_not_found"})
                 return
+            _wardrobe_photo_cache_invalidate(user_id, item_id)
             self._send_json(200, {"ok": True})
         except Exception:
             LOG.exception("Помилка видалення речі")
@@ -601,6 +661,15 @@ class WardrobeWebHandler(BaseHTTPRequestHandler):
                 return
 
             file_id = matching[0]
+
+            # Перевірка належності речі вже виконана через БД.
+            # Лише після неї дозволяємо повернути кешовані байти.
+            cached_photo = _wardrobe_photo_cache_get(user_id, item_id, file_id)
+            if cached_photo is not None:
+                cached_bytes, cached_type = cached_photo
+                self._send_bytes(200, cached_bytes, cached_type)
+                return
+
             api_response = requests.get(
                 f"{TELEGRAM_API}/bot{config.TELEGRAM_TOKEN}/getFile",
                 params={"file_id": file_id},
@@ -688,6 +757,9 @@ class WardrobeWebHandler(BaseHTTPRequestHandler):
                 image_format,
                 image_size,
                 len(photo_bytes),
+            )
+            _wardrobe_photo_cache_set(
+                user_id, item_id, file_id, photo_bytes, detected_type
             )
             self._send_bytes(200, photo_bytes, detected_type)
         except requests.RequestException:
