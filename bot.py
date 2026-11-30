@@ -17,6 +17,7 @@ import config
 import database
 import weather
 import ai_stylist
+import r2_storage
 from web_server import WardrobeWebHandler
 
 
@@ -419,7 +420,22 @@ async def save_new_home_city(message: types.Message, state: FSMContext):
     await message.answer(f"🌷 Готово! Тепер для прогнозу та підбору образів орієнтуватимуся на *{new_city}*.", reply_markup=main_keyboard, parse_mode="Markdown")
 
 
-# --- ПРИЙОМ НОВИХ ФОТО (ІЗ ЗАВАНТАЖЕННЯМ БАЙТІВ ДЛЯ GEMINI) ---
+# --- ПРИЙОМ НОВИХ ФОТО (ІЗ ЗАВАНТАЖЕННЯМ БАЙТІВ ДЛЯ GEMINI ТА R2) ---
+
+
+def detect_image_content_type(image_bytes: bytes) -> tuple:
+    """Визначає MIME-тип і розширення зображення за його сигнатурою."""
+    if image_bytes.startswith(b"\\xff\\xd8\\xff"):
+        return "image/jpeg", "jpg"
+    if image_bytes.startswith(b"\\x89PNG\\r\\n\\x1a\\n"):
+        return "image/png", "png"
+    if image_bytes.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif", "gif"
+    if image_bytes.startswith(b"RIFF") and image_bytes[8:12] == b"WEBP":
+        return "image/webp", "webp"
+    # Telegram зазвичай передає фото у JPEG. Це також безпечний fallback
+    # для вже завантаженого Telegram photo, якщо сигнатура не розпізнана.
+    return "image/jpeg", "jpg"
 
 
 @dp.message_handler(content_types=['photo'], state="*")
@@ -491,6 +507,68 @@ async def handle_clothing_photo(message: types.Message):
 
         if was_added:
             logging.info("Річ збережено в базі даних з усіма характеристиками")
+
+            # Фото вже завантажене з Telegram для Gemini. Після успішного
+            # додавання речі повторно використовуємо ці байти для Cloudflare R2.
+            # Якщо R2 тимчасово недоступне, запис у гардеробі та Telegram-фото
+            # залишаються працездатними.
+            try:
+                wardrobe_rows = await asyncio.to_thread(
+                    database.get_user_wardrobe, user_id, "все"
+                )
+                saved_item = next(
+                    (row for row in wardrobe_rows if row[0] == photo.file_id),
+                    None,
+                )
+
+                if saved_item:
+                    item_id = int(saved_item[2])
+                    content_type, extension = detect_image_content_type(image_bytes)
+                    object_key = f"wardrobe/{user_id}/{item_id}.{extension}"
+
+                    upload_result = await asyncio.to_thread(
+                        r2_storage.upload_bytes,
+                        image_bytes,
+                        object_key,
+                        content_type,
+                    )
+
+                    key_saved = await asyncio.to_thread(
+                        database.update_clothing_r2_key,
+                        item_id,
+                        user_id,
+                        object_key,
+                    )
+
+                    if key_saved:
+                        logging.info(
+                            "Фото речі завантажено в R2: user_id=%s, item_id=%s, "
+                            "key=%s, size=%s",
+                            user_id,
+                            item_id,
+                            object_key,
+                            upload_result.get("size"),
+                        )
+                    else:
+                        logging.warning(
+                            "Фото завантажено в R2, але ключ не збережено в БД: "
+                            "user_id=%s, item_id=%s",
+                            user_id,
+                            item_id,
+                        )
+                else:
+                    logging.warning(
+                        "Не вдалося знайти щойно додану річ для прив'язки фото R2: "
+                        "user_id=%s, file_id=%s",
+                        user_id,
+                        photo.file_id,
+                    )
+            except Exception:
+                logging.exception(
+                    "Не вдалося зберегти фото в Cloudflare R2; "
+                    "залишаємо Telegram як резервне джерело"
+                )
+
             details = [
                 f"♡ Назва: {title}",
                 f"Категорія: {category or 'не визначено'}",
