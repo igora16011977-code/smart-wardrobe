@@ -23,7 +23,7 @@ import time
 import uuid
 from threading import Lock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qsl, urlparse
+from urllib.parse import parse_qsl, quote, urlparse
 
 import requests
 from PIL import Image, UnidentifiedImageError
@@ -641,6 +641,50 @@ class WardrobeWebHandler(BaseHTTPRequestHandler):
                 cached_bytes, cached_type = cached_photo
                 self._send_photo_bytes(cached_bytes, cached_type)
                 return
+
+            # Основне джерело — Cloudflare R2. Ключ отримуємо лише після
+            # перевірки належності запису поточному користувачу.
+            # Для старих речей без r2_key або при збоях R2 нижче спрацює Telegram.
+            try:
+                r2_key = database.get_clothing_r2_key(item_id, user_id)
+                r2_public_url = (os.getenv("R2_PUBLIC_URL") or "").strip().rstrip("/")
+                if r2_key and r2_public_url:
+                    r2_url = f"{r2_public_url}/{quote(str(r2_key).lstrip('/'), safe='/')}"
+                    r2_response = requests.get(r2_url, timeout=20)
+                    r2_response.raise_for_status()
+                    r2_bytes = r2_response.content
+                    r2_type = _detect_image_content_type(r2_bytes)
+
+                    if not r2_bytes or not r2_type:
+                        raise ValueError("R2 повернув порожній файл або невідомий формат")
+
+                    # Перевіряємо, що це повноцінне зображення, а не лише файл
+                    # із відповідною сигнатурою.
+                    with Image.open(BytesIO(r2_bytes)) as image:
+                        image.verify()
+                    with Image.open(BytesIO(r2_bytes)) as image:
+                        image.load()
+                        r2_format = image.format
+                        r2_size = image.size
+
+                    LOG.info(
+                        "Фото успішно отримано з R2: item_id=%s, format=%s, "
+                        "size=%s, bytes=%s",
+                        item_id, r2_format, r2_size, len(r2_bytes),
+                    )
+                    _wardrobe_photo_cache_set(
+                        user_id, item_id, file_id, r2_bytes, r2_type
+                    )
+                    self._send_photo_bytes(r2_bytes, r2_type)
+                    return
+            except Exception:
+                # R2 не повинен блокувати доступ до гардероба: Telegram лишається
+                # резервним джерелом для старих фото та тимчасових збоїв сховища.
+                LOG.warning(
+                    "Не вдалося отримати фото з R2; використовую Telegram: "
+                    "user_id=%s, item_id=%s",
+                    user_id, item_id, exc_info=True,
+                )
 
             api_response = requests.get(
                 f"{TELEGRAM_API}/bot{config.TELEGRAM_TOKEN}/getFile",
