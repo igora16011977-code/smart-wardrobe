@@ -73,8 +73,22 @@ def init_db() -> None:
             cursor.execute("ALTER TABLE clothes ADD COLUMN IF NOT EXISTS color TEXT NOT NULL DEFAULT ''")
             cursor.execute("ALTER TABLE clothes ADD COLUMN IF NOT EXISTS material TEXT NOT NULL DEFAULT ''")
             cursor.execute("ALTER TABLE clothes ADD COLUMN IF NOT EXISTS style TEXT NOT NULL DEFAULT ''")
-            # Ключ фотографії у Cloudflare R2; NULL для старих записів.
+            # Ключ обробленої фотографії у Cloudflare R2.
+            # Для старих записів залишається NULL.
             cursor.execute("ALTER TABLE clothes ADD COLUMN IF NOT EXISTS r2_key TEXT")
+
+            # Окремий ключ оригіналу: оригінал не перезаписуємо обробленим фото.
+            cursor.execute("ALTER TABLE clothes ADD COLUMN IF NOT EXISTS original_r2_key TEXT")
+
+            # Старі записи позначаємо як legacy; лише нові записи отримують pending.
+            cursor.execute(
+                """ALTER TABLE clothes
+                   ADD COLUMN IF NOT EXISTS processing_status TEXT NOT NULL DEFAULT 'legacy'"""
+            )
+            cursor.execute(
+                """ALTER TABLE clothes
+                   ALTER COLUMN processing_status SET DEFAULT 'pending'"""
+            )
             cursor.execute(
                 """
                 CREATE UNIQUE INDEX IF NOT EXISTS
@@ -404,6 +418,67 @@ def update_clothing_r2_key(item_id: int, user_id: int, r2_key: str) -> bool:
                    SET r2_key = %s
                    WHERE id = %s AND user_id = %s""",
                 (r2_key, int(item_id), int(user_id)),
+            )
+            return cursor.rowcount > 0
+
+def get_clothing_photo_storage(item_id: int, user_id: int) -> Optional[dict]:
+    """Повертає ключі фото та стан обробки для речі конкретного користувача."""
+    with _db_session() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                """SELECT r2_key, original_r2_key, processing_status
+                   FROM clothes
+                   WHERE id = %s AND user_id = %s""",
+                (int(item_id), int(user_id)),
+            )
+            row = cursor.fetchone()
+            if not row:
+                return None
+            return {
+                "processed_r2_key": row[0],
+                "original_r2_key": row[1],
+                "processing_status": row[2],
+            }
+
+
+def update_clothing_photo_storage(
+    item_id: int,
+    user_id: int,
+    original_r2_key: str,
+    processed_r2_key: Optional[str],
+    processing_status: str,
+) -> bool:
+    """Атомарно зберігає ключі оригіналу/обробленого фото та стан обробки."""
+    original_r2_key = (original_r2_key or "").strip()
+    processed_r2_key = (processed_r2_key or "").strip() or None
+    processing_status = (processing_status or "").strip().casefold()
+
+    allowed_statuses = {"completed", "fallback", "failed"}
+    if not original_r2_key:
+        raise ValueError("Ключ оригінальної фотографії R2 не може бути порожнім.")
+    if processing_status not in allowed_statuses:
+        raise ValueError(
+            "Невідомий стан обробки фотографії. "
+            "Дозволено: completed, fallback або failed."
+        )
+    if processing_status == "completed" and not processed_r2_key:
+        raise ValueError("Для успішної обробки потрібен ключ обробленої фотографії R2.")
+
+    with _db_session() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                """UPDATE clothes
+                   SET original_r2_key = %s,
+                       r2_key = %s,
+                       processing_status = %s
+                   WHERE id = %s AND user_id = %s""",
+                (
+                    original_r2_key,
+                    processed_r2_key,
+                    processing_status,
+                    int(item_id),
+                    int(user_id),
+                ),
             )
             return cursor.rowcount > 0
 
