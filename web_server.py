@@ -20,6 +20,7 @@ import json
 import logging
 import os
 import time
+import uuid
 from threading import Lock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qsl, urlparse
@@ -276,6 +277,9 @@ class WardrobeWebHandler(BaseHTTPRequestHandler):
         if parsed.path.rstrip("/") == "/api/outfits/generate":
             self._handle_generate_outfits()
             return
+        if parsed.path.rstrip("/") == "/api/r2-test":
+            self._handle_r2_test()
+            return
         self._send_json(404, {"error": "not_found"})
 
     def do_DELETE(self):
@@ -292,6 +296,52 @@ class WardrobeWebHandler(BaseHTTPRequestHandler):
             self._send_bytes(200, b"OK", "text/plain; charset=utf-8")
         else:
             self._send_json(404, {"error": "not_found"})
+
+    def _handle_r2_test(self):
+        """Тимчасова діагностика R2; не читає і не змінює дані гардероба."""
+        expected_key = (os.getenv("R2_TEST_KEY") or "").strip()
+        supplied_key = (self.headers.get("X-R2-Test-Key") or "").strip()
+        if not expected_key or not supplied_key or not hmac.compare_digest(
+            supplied_key, expected_key
+        ):
+            self._send_json(404, {"error": "not_found"})
+            return
+
+        try:
+            import r2_storage
+
+            # Перевіряємо доступ до bucket без змін, перш ніж завантажувати тестовий файл.
+            r2_storage.check_connection()
+
+            test_buffer = BytesIO()
+            Image.new("RGB", (2, 2), (37, 112, 168)).save(test_buffer, format="PNG")
+            test_bytes = test_buffer.getvalue()
+            object_key = f"connectivity-test/{uuid.uuid4().hex}.png"
+            uploaded = r2_storage.upload_bytes(
+                test_bytes, object_key, content_type="image/png"
+            )
+
+            response = requests.get(uploaded["url"], timeout=20)
+            response.raise_for_status()
+            downloaded_bytes = response.content
+            content_type = response.headers.get("Content-Type", "").split(";", 1)[0].lower()
+            if downloaded_bytes != test_bytes or content_type != "image/png":
+                raise RuntimeError("Публічне читання не пройшло перевірку цілісності/MIME")
+
+            self._send_json(200, {
+                "ok": True,
+                "bucket_access": "ok",
+                "upload": "ok",
+                "public_read": "ok",
+                "content_type": content_type,
+                "size_bytes": len(downloaded_bytes),
+                "sha256_match": True,
+                "object_key": uploaded["key"],
+                "public_url": uploaded["url"],
+            })
+        except Exception:
+            LOG.exception("Тестове підключення Cloudflare R2 завершилося помилкою")
+            self._send_json(502, {"ok": False, "error": "r2_test_failed"})
 
     def _handle_wardrobe(self, parsed):
         user_id = self._get_authenticated_user()
