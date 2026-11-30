@@ -73,6 +73,8 @@ def init_db() -> None:
             cursor.execute("ALTER TABLE clothes ADD COLUMN IF NOT EXISTS color TEXT NOT NULL DEFAULT ''")
             cursor.execute("ALTER TABLE clothes ADD COLUMN IF NOT EXISTS material TEXT NOT NULL DEFAULT ''")
             cursor.execute("ALTER TABLE clothes ADD COLUMN IF NOT EXISTS style TEXT NOT NULL DEFAULT ''")
+            # Ключ фотографії у Cloudflare R2; NULL для старих записів.
+            cursor.execute("ALTER TABLE clothes ADD COLUMN IF NOT EXISTS r2_key TEXT")
             cursor.execute(
                 """
                 CREATE UNIQUE INDEX IF NOT EXISTS
@@ -375,3 +377,33 @@ def update_missing_clothing_attributes(
                  style, style, int(item_id), int(user_id)),
             )
             return cursor.fetchone() is not None
+
+
+def get_clothing_r2_key(item_id: int, user_id: int) -> Optional[str]:
+    """Повертає ключ фотографії R2 лише для речі зазначеного користувача."""
+    with _db_session() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                "SELECT r2_key FROM clothes WHERE id = %s AND user_id = %s",
+                (int(item_id), int(user_id)),
+            )
+            row = cursor.fetchone()
+            return row[0] if row and row[0] else None
+
+
+def update_clothing_r2_key(item_id: int, user_id: int, r2_key: str) -> bool:
+    """Зберігає ключ фотографії R2 лише для речі зазначеного користувача."""
+    r2_key = (r2_key or "").strip()
+    if not r2_key:
+        raise ValueError("Ключ фотографії R2 не може бути порожнім.")
+
+    with _db_session() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                """UPDATE clothes
+                   SET r2_key = %s
+                   WHERE id = %s AND user_id = %s""",
+                (r2_key, int(item_id), int(user_id)),
+            )
+            return cursor.rowcount > 0
+
