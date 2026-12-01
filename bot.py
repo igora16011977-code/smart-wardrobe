@@ -18,6 +18,7 @@ import database
 import weather
 import ai_stylist
 import r2_storage
+import photo_processor
 from web_server import WardrobeWebHandler
 
 
@@ -420,23 +421,7 @@ async def save_new_home_city(message: types.Message, state: FSMContext):
     await message.answer(f"🌷 Готово! Тепер для прогнозу та підбору образів орієнтуватимуся на *{new_city}*.", reply_markup=main_keyboard, parse_mode="Markdown")
 
 
-# --- ПРИЙОМ НОВИХ ФОТО (ІЗ ЗАВАНТАЖЕННЯМ БАЙТІВ ДЛЯ GEMINI ТА R2) ---
-
-
-def detect_image_content_type(image_bytes: bytes) -> tuple:
-    """Визначає MIME-тип і розширення зображення за його сигнатурою."""
-    if image_bytes.startswith(b"\\xff\\xd8\\xff"):
-        return "image/jpeg", "jpg"
-    if image_bytes.startswith(b"\\x89PNG\\r\\n\\x1a\\n"):
-        return "image/png", "png"
-    if image_bytes.startswith((b"GIF87a", b"GIF89a")):
-        return "image/gif", "gif"
-    if image_bytes.startswith(b"RIFF") and image_bytes[8:12] == b"WEBP":
-        return "image/webp", "webp"
-    # Telegram зазвичай передає фото у JPEG. Це також безпечний fallback
-    # для вже завантаженого Telegram photo, якщо сигнатура не розпізнана.
-    return "image/jpeg", "jpg"
-
+# --- ПРИЙОМ НОВИХ ФОТО: GEMINI + ОБРОБКА + R2 ---
 
 @dp.message_handler(content_types=['photo'], state="*")
 async def handle_clothing_photo(message: types.Message):
@@ -444,52 +429,43 @@ async def handle_clothing_photo(message: types.Message):
     photo = message.photo[-1]
 
     status = await message.reply(
-        "🔎 Розглядаю твою річ та визначаю її характеристики... 🌸"
+        "🔎 Аналізую річ і готую фото для твоєї шафи... 🌸"
     )
 
     try:
-        logging.info(
-            "Початок обробки фото користувача %s",
-            user_id
-        )
+        logging.info("Початок обробки фото користувача %s", user_id)
 
         photo_file = await bot.get_file(photo.file_id)
-
         photo_buffer = BytesIO()
-        await bot.download_file(
-            photo_file.file_path,
-            photo_buffer
-        )
+        await bot.download_file(photo_file.file_path, photo_buffer)
         image_bytes = photo_buffer.getvalue()
-
         if not image_bytes:
             raise ValueError("Фотографія порожня.")
 
-        logging.info(
-            "Фото завантажено. Розмір: %s байтів",
-            len(image_bytes)
-        )
+        logging.info("Фото отримано: %s байтів", len(image_bytes))
 
-        logging.info("Починаю аналіз Gemini")
-
-        clothing = await asyncio.wait_for(
-            asyncio.to_thread(
-                ai_stylist.analyze_clothing_image_structured,
-                image_bytes
+        # Gemini аналізує вхідне фото, а ClearBackdrop/OpenCV готують
+        # окрему версію для візуального гардероба. Обидва процеси паралельні.
+        clothing, photo_result = await asyncio.gather(
+            asyncio.wait_for(
+                asyncio.to_thread(
+                    ai_stylist.analyze_clothing_image_structured, image_bytes
+                ),
+                timeout=150,
             ),
-            timeout=150
+            asyncio.to_thread(photo_processor.process_clothing_photo, image_bytes),
         )
 
-        title = clothing.get("title", "").strip()
-        description = clothing.get("description", "").strip()
-        category = clothing.get("category", "").strip()
-        color = clothing.get("color", "").strip()
-        material = clothing.get("material", "").strip()
-        style = clothing.get("style", "").strip()
+        title = (clothing.get("title") or "").strip()
+        description = (clothing.get("description") or "").strip()
+        category = (clothing.get("category") or "").strip()
+        color = (clothing.get("color") or "").strip()
+        material = (clothing.get("material") or "").strip()
+        style = (clothing.get("style") or "").strip()
 
         logging.info(
             "Gemini завершив аналіз: title=%s, category=%s, color=%s, material=%s, style=%s",
-            title, category, color, material, style
+            title, category, color, material, style,
         )
 
         was_added = await asyncio.to_thread(
@@ -505,13 +481,25 @@ async def handle_clothing_photo(message: types.Message):
             style,
         )
 
-        if was_added:
-            logging.info("Річ збережено в базі даних з усіма характеристиками")
+        if not was_added:
+            logging.info(
+                "Повторне фото не додано: user_id=%s, file_id=%s",
+                user_id, photo.file_id,
+            )
+            await status.edit_text(
+                "♡ Ця річ уже є у твоєму гардеробі — повторно додавати її не потрібно. 💗"
+            )
+            return
 
-            # Фото вже завантажене з Telegram для Gemini. Після успішного
-            # додавання речі повторно використовуємо ці байти для Cloudflare R2.
-            # Якщо R2 тимчасово недоступне, запис у гардеробі та Telegram-фото
-            # залишаються працездатними.
+        logging.info("Річ додано до бази даних: user_id=%s", user_id)
+
+        # У R2 завантажуємо ТІЛЬКИ оброблене PNG. Оригінал залишається
+        # лише у Telegram як резервне джерело і не копіюється в R2.
+        processed_bytes = photo_result.get("processed_bytes")
+        processing_status = photo_result.get("status", "fallback")
+        r2_saved = False
+
+        if processed_bytes and processing_status == "completed":
             try:
                 wardrobe_rows = await asyncio.to_thread(
                     database.get_user_wardrobe, user_id, "все"
@@ -523,83 +511,69 @@ async def handle_clothing_photo(message: types.Message):
 
                 if saved_item:
                     item_id = int(saved_item[2])
-                    content_type, extension = detect_image_content_type(image_bytes)
-                    object_key = f"wardrobe/{user_id}/{item_id}.{extension}"
-
+                    object_key = f"wardrobe/{user_id}/{item_id}.png"
                     upload_result = await asyncio.to_thread(
                         r2_storage.upload_bytes,
-                        image_bytes,
+                        processed_bytes,
                         object_key,
-                        content_type,
+                        "image/png",
                     )
-
                     key_saved = await asyncio.to_thread(
                         database.update_clothing_r2_key,
                         item_id,
                         user_id,
                         object_key,
                     )
-
                     if key_saved:
+                        r2_saved = True
                         logging.info(
-                            "Фото речі завантажено в R2: user_id=%s, item_id=%s, "
-                            "key=%s, size=%s",
-                            user_id,
-                            item_id,
-                            object_key,
-                            upload_result.get("size"),
+                            "Оброблене фото збережено в R2: user_id=%s, item_id=%s, key=%s, size=%s",
+                            user_id, item_id, object_key, upload_result.get("size"),
                         )
                     else:
-                        logging.warning(
-                            "Фото завантажено в R2, але ключ не збережено в БД: "
-                            "user_id=%s, item_id=%s",
-                            user_id,
+                        logging.error(
+                            "R2 upload успішний, але ключ не збережено в БД: item_id=%s",
                             item_id,
                         )
                 else:
-                    logging.warning(
-                        "Не вдалося знайти щойно додану річ для прив'язки фото R2: "
-                        "user_id=%s, file_id=%s",
+                    logging.error(
+                        "Не знайдено щойно додану річ для прив'язки R2: user_id=%s",
                         user_id,
-                        photo.file_id,
                     )
             except Exception:
-                logging.exception(
-                    "Не вдалося зберегти фото в Cloudflare R2; "
-                    "залишаємо Telegram як резервне джерело"
-                )
-
-            details = [
-                f"♡ Назва: {title}",
-                f"Категорія: {category or 'не визначено'}",
-                f"Колір: {color or 'не визначено'}",
-                f"Матеріал: {material or 'не визначено'}",
-                f"Фасон: {style or 'не визначено'}",
-            ]
-            await status.edit_text(
-                "🌷 *Нова річ у твоєму гардеробі!*\n\n"
-                + "\n".join(details)
-                + f"\n\n📝 Опис: {description}\n"
-                + "Тепер ця річ доступна для створення нових образів. 🎀"
-            )
+                logging.exception("Не вдалося завантажити оброблене фото в R2")
         else:
-            logging.info(
-                "Повторне фото не додано: user_id=%s, file_id=%s",
-                user_id,
-                photo.file_id,
-            )
-            await status.edit_text(
-                "♡ Ця річ уже є у твоєму гардеробі — повторно додавати її не потрібно. 💗"
+            logging.warning(
+                "Обробка фото не завершилася; використовуватиметься Telegram fallback: %s",
+                photo_result.get("error"),
             )
 
-    except asyncio.TimeoutError:
-        logging.error("Перевищено час очікування Gemini")
+        details = [
+            f"♡ Назва: {title}",
+            f"Категорія: {category or 'не визначено'}",
+            f"Колір: {color or 'не визначено'}",
+            f"Матеріал: {material or 'не визначено'}",
+            f"Фасон: {style or 'не визначено'}",
+        ]
+        photo_note = (
+            "Фото підготовлено та збережено у візуальній шафі. ✨"
+            if r2_saved
+            else "Річ додано. Фото тимчасово відображатиметься через Telegram, оскільки обробка або збереження не завершилися."
+        )
         await status.edit_text(
-            "⏳ Фото обробляється довше, ніж очікувалося. Спробуй, будь ласка, ще раз трохи пізніше."
+            "🌷 *Нова річ у твоєму гардеробі!*\n\n"
+            + "\n".join(details)
+            + f"\n\n📝 Опис: {description}\n"
+            + photo_note
         )
 
+    except asyncio.TimeoutError:
+        logging.exception("Перевищено час очікування аналізу Gemini")
+        await status.edit_text(
+            "⏳ Аналіз триває довше, ніж очікувалося. Спробуй, будь ласка, ще раз трохи пізніше."
+        )
     except Exception:
-        logging.exception("Помилка обробки фотографії")
+        logging.exception("Помилка додавання фотографії")
         await status.edit_text(
             "🌷 Не вдалося додати цю річ. Спробуй надіслати фото ще раз трохи пізніше."
         )
