@@ -23,7 +23,7 @@ import time
 import uuid
 from threading import Lock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qsl, quote, urlparse
+from urllib.parse import parse_qsl, urlparse
 
 import requests
 from PIL import Image, UnidentifiedImageError
@@ -298,7 +298,7 @@ class WardrobeWebHandler(BaseHTTPRequestHandler):
             self._send_json(404, {"error": "not_found"})
 
     def _handle_r2_test(self):
-        """Тимчасова діагностика R2; не читає і не змінює дані гардероба."""
+        """Перевіряє авторизоване завантаження та читання через S3 API."""
         expected_key = (os.getenv("R2_TEST_KEY") or "").strip()
         supplied_key = (self.headers.get("X-R2-Test-Key") or "").strip()
         if not expected_key or not supplied_key or not hmac.compare_digest(
@@ -310,37 +310,35 @@ class WardrobeWebHandler(BaseHTTPRequestHandler):
         try:
             import r2_storage
 
-            # Перевіряємо доступ до bucket без змін, перш ніж завантажувати тестовий файл.
             r2_storage.check_connection()
-
             test_buffer = BytesIO()
             Image.new("RGB", (2, 2), (37, 112, 168)).save(test_buffer, format="PNG")
             test_bytes = test_buffer.getvalue()
             object_key = f"connectivity-test/{uuid.uuid4().hex}.png"
+
             uploaded = r2_storage.upload_bytes(
                 test_bytes, object_key, content_type="image/png"
             )
+            downloaded = r2_storage.download_bytes(object_key)
+            downloaded_bytes = downloaded["data"]
+            content_type = downloaded["content_type"]
 
-            response = requests.get(uploaded["url"], timeout=20)
-            response.raise_for_status()
-            downloaded_bytes = response.content
-            content_type = response.headers.get("Content-Type", "").split(";", 1)[0].lower()
             if downloaded_bytes != test_bytes or content_type != "image/png":
-                raise RuntimeError("Публічне читання не пройшло перевірку цілісності/MIME")
+                raise RuntimeError("S3 читання не пройшло перевірку цілісності/MIME")
 
             self._send_json(200, {
                 "ok": True,
                 "bucket_access": "ok",
                 "upload": "ok",
-                "public_read": "ok",
+                "authenticated_read": "ok",
                 "content_type": content_type,
                 "size_bytes": len(downloaded_bytes),
-                "sha256_match": True,
+                "sha256_match": hashlib.sha256(downloaded_bytes).hexdigest()
+                    == uploaded["sha256"],
                 "object_key": uploaded["key"],
-                "public_url": uploaded["url"],
             })
         except Exception:
-            LOG.exception("Тестове підключення Cloudflare R2 завершилося помилкою")
+            LOG.exception("Тест авторизованого підключення Cloudflare R2 завершився помилкою")
             self._send_json(502, {"ok": False, "error": "r2_test_failed"})
 
     def _handle_wardrobe(self, parsed):
@@ -647,30 +645,11 @@ class WardrobeWebHandler(BaseHTTPRequestHandler):
             # Для старих речей без r2_key або при збоях R2 нижче спрацює Telegram.
             try:
                 r2_key = database.get_clothing_r2_key(item_id, user_id)
-                r2_public_url = (os.getenv("R2_PUBLIC_URL") or "").strip().rstrip("/")
-                if r2_key and r2_public_url:
-                    r2_url = f"{r2_public_url}/{quote(str(r2_key).lstrip('/'), safe='/')}"
-                    r2_response = requests.get(r2_url, timeout=20)
-                    if not r2_response.ok:
-                        # Діагностика Cloudflare: не записуємо URL із параметрами,
-                        # токени чи вміст фото; лише статус, безпечні заголовки та
-                        # короткий текст відповіді сервера.
-                        diagnostic_headers = {
-                            name: r2_response.headers.get(name)
-                            for name in ("Server", "Content-Type", "CF-Ray", "Cache-Control")
-                            if r2_response.headers.get(name)
-                        }
-                        diagnostic_body = (r2_response.text or "")[:500]
-                        LOG.error(
-                            "Cloudflare R2 GET відхилено: item_id=%s, status=%s, "
-                            "headers=%r, response_body=%r",
-                            item_id,
-                            r2_response.status_code,
-                            diagnostic_headers,
-                            diagnostic_body,
-                        )
-                    r2_response.raise_for_status()
-                    r2_bytes = r2_response.content
+                if r2_key:
+                    import r2_storage
+
+                    r2_object = r2_storage.download_bytes(str(r2_key))
+                    r2_bytes = r2_object["data"]
                     r2_type = _detect_image_content_type(r2_bytes)
 
                     if not r2_bytes or not r2_type:
