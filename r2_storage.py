@@ -1,8 +1,4 @@
-"""Окремий модуль для тестового сховища Cloudflare R2.
-
-Модуль не змінює наявне зберігання фотографій у Telegram або базі даних.
-Він лише надає функції для окремого тестового завантаження об'єктів у R2.
-"""
+"""Cloudflare R2 storage helpers (S3-compatible API)."""
 
 import hashlib
 import os
@@ -20,11 +16,10 @@ def _required_env(name: str) -> str:
 
 
 def _get_client():
-    """Створює S3-сумісний клієнт Cloudflare R2 лише за викликом функції."""
+    """Створює S3-сумісний клієнт Cloudflare R2."""
     account_id = _required_env("R2_ACCOUNT_ID")
     access_key_id = _required_env("R2_ACCESS_KEY_ID")
     secret_access_key = _required_env("R2_SECRET_ACCESS_KEY")
-
     endpoint_url = f"https://{account_id}.r2.cloudflarestorage.com"
 
     return boto3.client(
@@ -47,12 +42,7 @@ def upload_bytes(
     object_key: str,
     content_type: str = "application/octet-stream",
 ) -> dict:
-    """Завантажує байти в R2 та повертає ключ, URL, розмір і SHA-256.
-
-    object_key має бути заданий явно. Функція не перезаписує/не видаляє
-    жодних інших об'єктів, але якщо ключ уже існує, R2 замінить його.
-    Для тестів використовуйте унікальний ключ.
-    """
+    """Завантажує байти в R2; повертає метадані та публічну URL-адресу."""
     if not isinstance(data, bytes) or not data:
         raise ValueError("Для завантаження потрібно передати непорожні bytes.")
 
@@ -62,9 +52,7 @@ def upload_bytes(
 
     bucket = _required_env("R2_BUCKET_NAME")
     public_base = _required_env("R2_PUBLIC_URL").rstrip("/")
-
-    client = _get_client()
-    client.put_object(
+    _get_client().put_object(
         Bucket=bucket,
         Key=key,
         Body=data,
@@ -72,18 +60,46 @@ def upload_bytes(
         CacheControl="public, max-age=86400",
     )
 
-    encoded_key = quote(key, safe="/")
     return {
         "bucket": bucket,
         "key": key,
-        "url": f"{public_base}/{encoded_key}",
+        "url": f"{public_base}/{quote(key, safe='/')}",
         "size": len(data),
         "sha256": hashlib.sha256(data).hexdigest(),
     }
 
 
+def download_bytes(object_key: str) -> dict:
+    """Отримує об'єкт з R2 через авторизований S3 API, а не через r2.dev."""
+    key = (object_key or "").strip().lstrip("/")
+    if not key:
+        raise ValueError("Не задано object_key.")
+
+    response = _get_client().get_object(
+        Bucket=_required_env("R2_BUCKET_NAME"),
+        Key=key,
+    )
+    body = response.get("Body")
+    if body is None:
+        raise RuntimeError("R2 не повернув тіло об'єкта.")
+
+    try:
+        data = body.read()
+    finally:
+        body.close()
+
+    if not data:
+        raise RuntimeError("R2 повернув порожній об'єкт.")
+
+    content_type = (response.get("ContentType") or "").split(";", 1)[0].strip().lower()
+    return {
+        "data": data,
+        "content_type": content_type or "application/octet-stream",
+        "size": len(data),
+    }
+
+
 def check_connection() -> bool:
-    """Перевіряє доступ до вказаного bucket без змін у його вмісті."""
-    bucket = _required_env("R2_BUCKET_NAME")
-    _get_client().head_bucket(Bucket=bucket)
+    """Перевіряє доступ до bucket без змін у його вмісті."""
+    _get_client().head_bucket(Bucket=_required_env("R2_BUCKET_NAME"))
     return True
