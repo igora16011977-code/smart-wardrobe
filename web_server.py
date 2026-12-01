@@ -651,6 +651,24 @@ class WardrobeWebHandler(BaseHTTPRequestHandler):
                 if r2_key and r2_public_url:
                     r2_url = f"{r2_public_url}/{quote(str(r2_key).lstrip('/'), safe='/')}"
                     r2_response = requests.get(r2_url, timeout=20)
+                    if not r2_response.ok:
+                        # Діагностика Cloudflare: не записуємо URL із параметрами,
+                        # токени чи вміст фото; лише статус, безпечні заголовки та
+                        # короткий текст відповіді сервера.
+                        diagnostic_headers = {
+                            name: r2_response.headers.get(name)
+                            for name in ("Server", "Content-Type", "CF-Ray", "Cache-Control")
+                            if r2_response.headers.get(name)
+                        }
+                        diagnostic_body = (r2_response.text or "")[:500]
+                        LOG.error(
+                            "Cloudflare R2 GET відхилено: item_id=%s, status=%s, "
+                            "headers=%r, response_body=%r",
+                            item_id,
+                            r2_response.status_code,
+                            diagnostic_headers,
+                            diagnostic_body,
+                        )
                     r2_response.raise_for_status()
                     r2_bytes = r2_response.content
                     r2_type = _detect_image_content_type(r2_bytes)
