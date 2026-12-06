@@ -2,30 +2,28 @@
 import os
 from dotenv import load_dotenv
 
-# Завантажуємо змінні з прихованого файлу .env
+# Завантаження локальних змінних із .env
 load_dotenv()
 
-# Тепер код абсолютно безпечний! Він бере ключі з налаштувань сервера або .env
-TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
-WEATHER_API_KEY = os.getenv("WEATHER_API_KEY")
+# Telegram
+TELEGRAM_TOKEN = (os.getenv("TELEGRAM_TOKEN") or "").strip()
 
+# Google Gemini
+GEMINI_API_KEY = (os.getenv("GEMINI_API_KEY") or "").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip()
+
+# OpenAI — поки залишаємо для сумісності зі старим кодом
+OPENAI_API_KEY = (os.getenv("OPENAI_API_KEY") or "").strip()
+
+# Погода
+WEATHER_API_KEY = (os.getenv("WEATHER_API_KEY") or "").strip()
+
+# Адміністратор
 try:
     ADMIN_ID = int(os.getenv("ADMIN_ID", "1902059714"))
-except ValueError:
+except (TypeError, ValueError):
     ADMIN_ID = 1902059714
 
-import os
-from dotenv import load_dotenv
-
-load_dotenv()
-
-TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
-WEATHER_API_KEY = os.getenv("WEATHER_API_KEY")
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")  # Наш новий безкоштовний ШІ 💖
-
-try:
-    ADMIN_ID = int(os.getenv("ADMIN_ID", "1902059714"))
-except ValueError:
-    ADMIN_ID = 1902059714
-
+# Перевірка обов'язкового налаштування
+if not TELEGRAM_TOKEN:
+    raise RuntimeError("Не задано TELEGRAM_TOKEN у налаштуваннях.")
