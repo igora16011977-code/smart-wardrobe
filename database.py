@@ -97,6 +97,12 @@ def init_db() -> None:
                 WHERE file_unique_id IS NOT NULL
                 """
             )
+            # Перцептивний відбиток ОРИГІНАЛЬНОГО фото для пошуку повторів.
+            cursor.execute("ALTER TABLE clothes ADD COLUMN IF NOT EXISTS image_phash TEXT")
+            cursor.execute(
+                "CREATE INDEX IF NOT EXISTS ix_clothes_user_image_phash "
+                "ON clothes (user_id, image_phash) WHERE image_phash IS NOT NULL"
+            )
 
 
 def _detect_category(description: str) -> str:
@@ -147,6 +153,79 @@ def _detect_category(description: str) -> str:
     return "верх"
 
 
+def _phash_distance(hash_a: str, hash_b: str) -> int:
+    """Кількість різних бітів у двох 64-бітних перцептивних хешах."""
+    try:
+        return (int(hash_a, 16) ^ int(hash_b, 16)).bit_count()
+    except (TypeError, ValueError):
+        return 64
+
+
+def is_duplicate_clothing_photo(
+    user_id: int, file_id: str, file_unique_id: Optional[str],
+    image_phash: Optional[str], threshold: int = 6,
+) -> bool:
+    """Перевіряє повтор за Telegram ID або близьким pHash оригіналу.
+
+    pHash виявляє однакове/майже однакове фото після зміни розміру чи
+    перекодування. Він не гарантує розпізнавання того самого предмета
+    на зовсім іншому ракурсі.
+    """
+    with _db_session() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                "SELECT 1 FROM clothes WHERE user_id = %s AND "
+                "(file_id = %s OR (%s::text IS NOT NULL AND file_unique_id = %s)) LIMIT 1",
+                (int(user_id), file_id, file_unique_id, file_unique_id),
+            )
+            if cursor.fetchone():
+                return True
+            if not image_phash:
+                return False
+            cursor.execute(
+                "SELECT image_phash FROM clothes "
+                "WHERE user_id = %s AND image_phash IS NOT NULL",
+                (int(user_id),),
+            )
+            return any(
+                _phash_distance(image_phash, row[0]) <= threshold
+                for row in cursor.fetchall()
+            )
+
+
+def get_clothes_without_image_phash(user_id: Optional[int] = None):
+    """Повертає записи без pHash для одноразового безпечного заповнення."""
+    with _db_session() as conn:
+        with conn.cursor() as cursor:
+            if user_id is None:
+                cursor.execute(
+                    "SELECT id, user_id, file_id FROM clothes "
+                    "WHERE image_phash IS NULL ORDER BY id"
+                )
+            else:
+                cursor.execute(
+                    "SELECT id, user_id, file_id FROM clothes "
+                    "WHERE image_phash IS NULL AND user_id = %s ORDER BY id",
+                    (int(user_id),),
+                )
+            return cursor.fetchall()
+
+
+def update_clothing_image_phash(item_id: int, user_id: int, image_phash: str) -> bool:
+    """Зберігає pHash оригінального фото, не змінюючи інші поля речі."""
+    image_phash = (image_phash or "").strip().lower()
+    if len(image_phash) != 16 or any(c not in "0123456789abcdef" for c in image_phash):
+        raise ValueError("Некоректний pHash: очікується 16 шістнадцяткових символів.")
+    with _db_session() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                "UPDATE clothes SET image_phash = %s "
+                "WHERE id = %s AND user_id = %s AND image_phash IS NULL",
+                (image_phash, int(item_id), int(user_id)),
+            )
+            return cursor.rowcount > 0
+
+
 def add_clothing(
     user_id: int,
     file_id: str,
@@ -157,6 +236,7 @@ def add_clothing(
     color: str = "",
     material: str = "",
     style: str = "",
+    image_phash: Optional[str] = None,
 ) -> bool:
     """Додає річ з характеристиками Gemini.
 
@@ -202,17 +282,27 @@ def add_clothing(
             if cursor.fetchone():
                 return False
 
+            # Додатковий захист: порівняння оригінального фото, а не PNG після OpenAI.
+            if image_phash:
+                cursor.execute(
+                    "SELECT image_phash FROM clothes "
+                    "WHERE user_id = %s AND image_phash IS NOT NULL",
+                    (int(user_id),),
+                )
+                if any(_phash_distance(image_phash, row[0]) <= 6 for row in cursor.fetchall()):
+                    return False
+
             cursor.execute(
                 """
                 INSERT INTO clothes
                     (user_id, file_id, file_unique_id, title, description,
-                     category, color, material, style)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                     category, color, material, style, image_phash)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT DO NOTHING
                 RETURNING id
                 """,
                 (int(user_id), file_id, file_unique_id, title, description,
-                 category, color, material, style),
+                 category, color, material, style, image_phash),
             )
             return cursor.fetchone() is not None
 
