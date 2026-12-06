@@ -85,6 +85,25 @@ def _get_openai_client():
     return OpenAI(api_key=api_key, timeout=180.0, max_retries=2)
 
 
+def compute_image_phash(image_bytes: bytes) -> str:
+    """Обчислює 64-бітний pHash оригінального фото до будь-якого редагування."""
+    if not image_bytes:
+        raise ValueError("Не отримано дані фотографії для pHash.")
+    image = cv2.imdecode(np.frombuffer(image_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if image is None:
+        raise ValueError("Не вдалося прочитати фото для обчислення pHash.")
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    resized = cv2.resize(gray, (32, 32), interpolation=cv2.INTER_AREA).astype(np.float32)
+    dct = cv2.dct(resized)
+    low = dct[:8, :8].flatten()
+    median = float(np.median(low[1:]))
+    bits = low > median
+    value = 0
+    for bit in bits:
+        value = (value << 1) | int(bit)
+    return f"{value:016x}"
+
+
 def edit_wardrobe_image(image_bytes: bytes) -> bytes:
     """Редагує фото одягу через OpenAI Images API та повертає PNG."""
     if not isinstance(image_bytes, (bytes, bytearray)) or not image_bytes:
