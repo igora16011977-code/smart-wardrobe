@@ -444,6 +444,21 @@ async def handle_clothing_photo(message: types.Message):
 
         logging.info("Фото отримано: %s байтів", len(image_bytes))
 
+        # Відбиток рахуємо з ОРИГІНАЛУ до видалення фону/редагування OpenAI.
+        image_phash = await asyncio.to_thread(
+            photo_processor.compute_image_phash, image_bytes
+        )
+        is_duplicate = await asyncio.to_thread(
+            database.is_duplicate_clothing_photo,
+            user_id, photo.file_id, photo.file_unique_id, image_phash,
+        )
+        if is_duplicate:
+            await status.edit_text(
+                "♡ Схоже, ця річ уже є у твоєму гардеробі. Повторно додавати її не потрібно. 💗"
+            )
+            logging.info("Дублікат фото відхилено до AI-обробки: user_id=%s", user_id)
+            return
+
         # Gemini аналізує вхідне фото, а ClearBackdrop/OpenCV готують
         # окрему версію для візуального гардероба. Обидва процеси паралельні.
         clothing, photo_result = await asyncio.gather(
@@ -479,6 +494,7 @@ async def handle_clothing_photo(message: types.Message):
             color,
             material,
             style,
+            image_phash,
         )
 
         if not was_added:
